@@ -5,8 +5,10 @@ mixer's *sets*, media-player naming), plus the library's persisted view
 preferences: the set of **excluded crates** (top-level subfolders hidden from
 the library and playback), the last open crate, hearted favorites, and the
 **recently-played history** (newest first, capped).  One JSON file
-(``runtime/media_playlists.json``), atomic writes, corrupt/missing files load
-as empty — never an error.
+(``runtime/media_playlists.json``), atomic fsynced writes, corrupt/missing files
+load as empty — never an error.  An unusable file (corrupt, wrong shape,
+foreign or newer schema) is first moved aside to
+``<stem>.<reason>-YYYYMMDD-HHMMSS.json`` so no save can overwrite it.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -36,6 +39,9 @@ class MediaPlaylists:
         # Measured loudness gains (auto-level), path -> float.  A cache, not
         # user data: losing it only means re-measuring on next play.
         self.gains: dict[str, float] = {}
+        # Set when a bad store file could not be moved aside: saving would
+        # overwrite it, so this session stays in memory only.
+        self._save_blocked = False
         self._load()
 
     # -- playlists -------------------------------------------------------------
@@ -248,9 +254,20 @@ class MediaPlaylists:
             return
         try:
             data = json.loads(self._path.read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                raise ValueError(f'top level is {type(data).__name__}, not an object')
             meta = data.get('_meta') or {}
             if meta.get('schema') not in (None, SCHEMA):
                 log.warning('media playlists: ignoring foreign file %s', self._path)
+                self._preserve_bad_file('foreign')
+                return
+            version = meta.get('schema_version')
+            if isinstance(version, int) and version > SCHEMA_VERSION:
+                # Written by a newer build: rewriting it as this version would
+                # drop whatever that build added, so it is moved aside whole.
+                log.warning('media playlists: %s is schema_version %d, newer '
+                            'than %d', self._path, version, SCHEMA_VERSION)
+                self._preserve_bad_file('newer')
                 return
             raw = data.get('playlists') or {}
             self._lists = {str(k): [str(p) for p in v]
@@ -272,6 +289,35 @@ class MediaPlaylists:
                      len(self._lists), len(self.excluded))
         except Exception as exc:
             log.warning('media playlists: load failed (%s): %s', self._path, exc)
+            # A half-applied load is worse than none: start clean.
+            self._lists, self.excluded, self.last_bucket = {}, set(), None
+            self.prefs, self.favorites, self.recent, self.gains = {}, set(), [], {}
+            self._preserve_bad_file('corrupt')
+
+    def _preserve_bad_file(self, reason: str) -> None:
+        """Move an unusable store file aside before anything can overwrite it.
+
+        The file is renamed (bytes untouched) to
+        ``<stem>.<reason>-YYYYMMDD-HHMMSS.json`` beside the original, local
+        time.  Moving rather than copying makes it once per bad file: the
+        next save finds no file and writes a fresh one.  If the rename fails,
+        saving is disabled for the session so the file is never clobbered.
+        """
+        stem = f'{self._path.stem}.{reason}-{time.strftime("%Y%m%d-%H%M%S")}'
+        dest = self._path.with_name(f'{stem}.json')
+        n = 2
+        while dest.exists():
+            dest = self._path.with_name(f'{stem}-{n}.json')
+            n += 1
+        try:
+            os.replace(self._path, dest)
+        except OSError as exc:
+            self._save_blocked = True
+            log.warning('media playlists: could not move %s aside to %s (%s); '
+                        'saving disabled this session', self._path, dest, exc)
+            return
+        log.warning('media playlists: unusable store %s (%s) moved aside to %s; '
+                    'starting empty', self._path, reason, dest)
 
     def save(self) -> bool:
         # 2026-09-01: merge in any playlist an external process (a tuning
@@ -294,6 +340,11 @@ class MediaPlaylists:
                         lists[name] = [str(p) for p in tracks]
         except Exception as exc:
             log.debug('media playlists: pre-save merge skipped (%s): %s', self._path, exc)
+            if self._path.exists():
+                self._preserve_bad_file('corrupt')
+        if self._save_blocked:
+            log.debug('media playlists: save skipped, %s is preserved', self._path)
+            return False
         payload = {'_meta': {'schema': SCHEMA, 'schema_version': SCHEMA_VERSION},
                    'playlists': lists,
                    'excluded': sorted(self.excluded),
@@ -309,6 +360,8 @@ class MediaPlaylists:
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as fh:
                     json.dump(payload, fh, indent=1)
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 os.replace(tmp, self._path)
             finally:
                 if os.path.exists(tmp):
