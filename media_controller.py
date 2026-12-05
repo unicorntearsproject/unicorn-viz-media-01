@@ -19,7 +19,7 @@ reserved for that feature and parsed but not yet acted upon.
 """
 from __future__ import annotations
 
-__version__ = '0.31.2'
+__version__ = '0.31.3'
 
 import hashlib
 import json
@@ -1506,7 +1506,9 @@ class MediaController:
         elif self._status == 'playing' and self._backend.is_ended():
             # Track finished — auto-advance within the active view, honouring
             # the repeat mode (ALL wraps, ONE restarts, OFF stops at the end).
-            if self._library:
+            if self._ended_without_playing():
+                pass                      # too many duds in a row: stopped
+            elif self._library:
                 if self.repeat == 'one':
                     self._start_track(self._index)
                 else:
@@ -2431,6 +2433,37 @@ class MediaController:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    #: A track that "ends" having played less than this never really played.
+    _DUD_PLAYED_S = 1.0
+    #: This many of those in a row stops playback instead of trying the next.
+    _MAX_DUDS_IN_A_ROW = 3
+
+    def _ended_without_playing(self) -> bool:
+        """Count a track that ended without playing; True once playback is stopped.
+
+        With the music drive unmounted (or files moved since the scan) every
+        track "ends" the frame after it starts.  Advancing each time started a
+        new track per frame, each with a log line, a store write and an
+        auto-level thread, forever under repeat-all (audit 2026-11-27, P1-2).
+        After ``_MAX_DUDS_IN_A_ROW`` such tracks the player stops and says so.
+        """
+        played = self._position_s >= self._DUD_PLAYED_S
+        short = 0.0 < self._duration_s <= self._DUD_PLAYED_S * 2.0   # a real, tiny track
+        if played or short:
+            self._dud_streak = 0
+            return False
+        self._dud_streak = getattr(self, '_dud_streak', 0) + 1
+        if self._dud_streak < self._MAX_DUDS_IN_A_ROW:
+            return False
+        self._dud_streak = 0
+        self._is_playing = False
+        self._status = 'stopped'
+        log.warning(
+            'media-01: playback stopped: %d tracks in a row could not be played '
+            '(last: %s). Is the music drive mounted, and is the audio output '
+            'available?', self._MAX_DUDS_IN_A_ROW, self._title or '?')
+        return True
 
     def _start_track(self, index: int) -> None:
         # Playing again, so a later exhaustion is a new event to announce.
