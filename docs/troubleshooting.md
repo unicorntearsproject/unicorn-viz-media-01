@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-07-07
+Last updated: 2026-12-05
 
 ## Nothing plays / "no backend" message
 
@@ -36,13 +36,11 @@ are fine, but files must actually match one of the known extensions
 
 ## Falls back to `aplay` and nothing (or only noise) plays
 
-`aplay` is listed as a last-resort subprocess fallback, but unlike the
-`mpv`/`ffplay` command lines it is invoked with **no format-conversion
-flags** (`[aplay, path]`). `aplay` natively only understands WAV/raw PCM —
-if your library is mostly MP3/FLAC/etc. and VLC, mpv, *and* ffplay are all
-unavailable, playback will fail or produce noise on non-WAV files even
-though a "backend" was found. Installing `mpv` or `ffplay` (or, better,
-`python-vlc` + system VLC) resolves this properly.
+`aplay` is the last-resort subprocess fallback and only understands WAV, so
+since 0.31.5 it plays `.wav` files only: any other file is refused with a
+log line (`aplay cannot decode …`) instead of being played as loud static,
+and after three refusals in a row playback stops.  Installing `mpv` or
+`ffplay` (or, better, `python-vlc` + system VLC) plays everything.
 
 ## Tags show as the filename instead of real title/artist/album
 

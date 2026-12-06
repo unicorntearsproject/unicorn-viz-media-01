@@ -137,6 +137,7 @@ def test_uncached_gain_is_measured_in_the_background(tmp_path, monkeypatch) -> N
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and 0.8 not in ctl._backend.gains:
         time.sleep(0.01)
+        ctl.update(0.016, None)            # results apply on the main thread
     assert 0.8 in ctl._backend.gains       # applied once measured
     assert ctl.playlists.gain_for(str(tmp_path / 'a.mp3')) == 0.8  # cached
     ctl.shutdown()

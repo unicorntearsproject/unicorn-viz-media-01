@@ -224,8 +224,11 @@ class MediaDeckWindow:
         self._mouse_scale_x = 1.0
         self._mouse_scale_y = 1.0
         self._sel = 0                     # library selection (view row)
+        self._sel_track: int | None = None  # library index the selection is on
+        self._sel_view: list = []         # the view _sel_track was read from
         self._query = ''                  # search filter
         self._search_focused = False
+        self._text_input_on = False       # SDL text input started by us
         self._rows_visible = 10
         self._scroll = 0                  # stable list scroll (no recentering)
         # Folder pane (top third of the browser).  The accordion it replaced
@@ -248,6 +251,10 @@ class MediaDeckWindow:
         # One open flyout at a time owns these: its on-screen rect (wheel
         # routing) and its own scroll offset in rows.  Reset on open/close.
         self._flyout_rect: tuple[int, int, int, int] | None = None
+        # The last *finished* frame's flyout rect, published under the frame
+        # lock with the regions.  _flyout_rect itself is cleared at the start
+        # of every render, so input read it as "no flyout" most of the time.
+        self._flyout_hit: tuple[int, int, int, int] | None = None
         self._fly_scroll = 0
         self._menu_scroll = 0               # long context menus scroll too
         self._menu_rect: tuple[int, int, int, int] | None = None
@@ -332,6 +339,7 @@ class MediaDeckWindow:
 
     def close_now(self) -> None:
         self._pending_shutdown = True
+        self._set_text_input(False)
         self._thread_stop.set()
         if self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=1.0)
@@ -384,7 +392,97 @@ class MediaDeckWindow:
     # -- input ------------------------------------------------------------------
 
     def on_sdl_event(self, event: Any) -> None:
+        """Handle one SDL event for this window (main thread), then switch
+        SDL text input on or off to match whether a text field is open."""
         if self._pending_shutdown or self._window is None or not _SDL_OK:
+            return
+        self._handle_event(event)
+        self._set_text_input(self._text_field_open())
+
+    def _text_field_open(self) -> bool:
+        return (self._prompt is not None or self._tag_edit is not None
+                or self._search_focused)
+
+    def _set_text_input(self, active: bool) -> None:
+        """Enable/disable SDL text input (SDL_TEXTINPUT events, layout, IME).
+
+        Same pattern as dj-mixer-01's deck: the toggle is process-wide, so it
+        is on only while a field in this window has the keyboard.  While it
+        is on, printable characters arrive as SDL_TEXTINPUT already resolved
+        through the keyboard layout, Shift and Caps Lock (audit 2026-11-27,
+        P2-8); the key handlers then only own control keys and paste.
+        """
+        if active == self._text_input_on or not _SDL_OK:
+            return
+        try:
+            if active:
+                sdl2.SDL_StartTextInput()
+            else:
+                sdl2.SDL_StopTextInput()
+            self._text_input_on = active
+        except Exception as exc:
+            log.debug('media-deck: text input toggle failed: %s', exc)
+
+    def _on_text(self, text: str) -> None:
+        """Typed characters (SDL_TEXTINPUT or paste) for the open field."""
+        text = ''.join(ch for ch in text if ch.isprintable())
+        if not text:
+            return
+        if self._prompt is not None:
+            self._prompt['value'] = str(self._prompt.get('value', '')) + text
+            self._prompt['msg'] = ''
+        elif self._tag_edit is not None and _tags_mod is not None:
+            ed = self._tag_edit
+            fields = _tags_mod.TAG_FIELDS
+            key = fields[ed['focus'] % len(fields)]
+            ed['fields'][key] = str(ed['fields'].get(key, '')) + text
+            ed['msg'] = ''
+        elif self._search_focused:
+            self._query += text
+
+    def _typed(self, sym: int, mod: int) -> str | None:
+        """Text a KEYDOWN adds to a field, or None when it is not typing.
+
+        Ctrl+V pastes the clipboard.  Other Ctrl/Alt chords never type.
+        Without SDL text input (it could not be started) printable keys
+        fall back to the keysym, with Shift and Caps Lock applied to letters.
+        """
+        if mod & (sdl2.KMOD_CTRL | sdl2.KMOD_GUI) and sym == sdl2.SDLK_v:
+            return self._clipboard_text()
+        if mod & (sdl2.KMOD_CTRL | sdl2.KMOD_ALT | sdl2.KMOD_GUI):
+            return None
+        if self._text_input_on or not 32 <= sym < 127:
+            return None
+        ch = chr(sym)
+        upper = bool(mod & (sdl2.KMOD_LSHIFT | sdl2.KMOD_RSHIFT)) != bool(
+            mod & sdl2.KMOD_CAPS)
+        return ch.upper() if upper else ch
+
+    @staticmethod
+    def _clipboard_text() -> str:
+        """The clipboard's text on one line, or '' (never raises)."""
+        try:
+            if not sdl2.SDL_HasClipboardText():
+                return ''
+            raw = sdl2.SDL_GetClipboardText()
+            if not raw:
+                return ''
+            text = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw)
+        except Exception as exc:
+            log.debug('media-deck: clipboard read failed: %s', exc)
+            return ''
+        return ' '.join(text.split())
+
+    def _handle_event(self, event: Any) -> None:
+        if event.type == sdl2.SDL_TEXTINPUT:
+            if self._text_field_open():
+                try:
+                    raw = event.text.text
+                    text = (raw.decode('utf-8', 'replace')
+                            if isinstance(raw, bytes) else str(raw))
+                except Exception:
+                    return
+                self._on_text(text.partition('\x00')[0])
             return
         if event.type == sdl2.SDL_WINDOWEVENT:
             if event.window.event == sdl2.SDL_WINDOWEVENT_CLOSE:
@@ -404,7 +502,8 @@ class MediaDeckWindow:
                          bool(event.key.repeat))
             return
         if event.type == sdl2.SDL_MOUSEWHEEL:
-            self._wheel(-int(event.wheel.y) or 1)
+            if int(event.wheel.y):            # a sideways-only tilt is not a scroll
+                self._wheel(-int(event.wheel.y))
             return
         if event.type == sdl2.SDL_MOUSEMOTION:
             # Tracked for the hover highlight; the render thread reads it,
@@ -452,7 +551,7 @@ class MediaDeckWindow:
         if self._tag_edit is not None:
             self._tag_edit_key(sym, mod)
             return
-        if self._search_focused and self._search_key(sym):
+        if self._search_focused and self._search_key(sym, mod):
             return
         if sym == sdl2.SDLK_ESCAPE:
             if time.monotonic() < self._close_confirm_deadline:
@@ -507,16 +606,26 @@ class MediaDeckWindow:
         except Exception as exc:
             log.warning('media-deck: fullscreen toggle failed: %s', exc)
 
-    def _search_key(self, sym: int) -> bool:
+    def _search_key(self, sym: int, mod: int = 0) -> bool:
+        """Keys for the focused search box; False lets the key through.
+
+        Ctrl/Alt chords (Ctrl+Alt+M and the other global hotkeys) pass
+        through instead of being typed into the query (audit 2026-11-27,
+        P2-9).  Printable text arrives as SDL_TEXTINPUT (see _on_text).
+        """
         if sym in (sdl2.SDLK_RETURN, sdl2.SDLK_KP_ENTER, sdl2.SDLK_ESCAPE):
             self._search_focused = False
             return True
         if sym == sdl2.SDLK_BACKSPACE:
             self._query = self._query[:-1]
             return True
-        if 32 <= sym < 127:
-            self._query += chr(sym)
+        text = self._typed(sym, mod)
+        if text is not None:
+            self._query += ''.join(ch for ch in text if ch.isprintable())
             return True
+        if self._text_input_on and 32 <= sym < 127 and not (
+                mod & (sdl2.KMOD_CTRL | sdl2.KMOD_ALT | sdl2.KMOD_GUI)):
+            return True                    # its character comes as TEXTINPUT
         return False
 
     def _move_sel(self, delta: int) -> None:
@@ -549,7 +658,9 @@ class MediaDeckWindow:
         if self._menu is not None:
             self._menu_scroll = max(0, self._menu_scroll + step)
             return
-        if self._in(self._flyout_rect, mx, my):
+        with self._frame_lock:
+            fly = self._flyout_hit
+        if self._in(fly, mx, my):
             self._fly_scroll = max(0, self._fly_scroll + step * 2)
             return
         if self._in(self._folder_rect, mx, my):
@@ -628,7 +739,10 @@ class MediaDeckWindow:
                         if r[0] <= x <= r[2] and r[1] <= y <= r[3]), None)
             row = next((r for r in self._rows
                         if r[0] <= x <= r[2] and r[1] <= y <= r[3]), None)
+            on_flyout = self._in(self._flyout_hit, x, y)
         self._search_focused = False
+        if on_flyout and hit is None:
+            return             # the flyout's own padding: never the row beneath
         # Regions win over rows: per-row controls (the ♥) and open flyouts
         # sit on top of the track list.
         if row is not None and hit is None:
@@ -669,9 +783,11 @@ class MediaDeckWindow:
                 self._c.set_mode(payload)
                 self._pl_open = self._sort_open = False
                 self._sel = 0
+                self._sel_track = None          # a fresh view starts at the top
             elif action == 'set_bucket':
                 self._c.set_bucket(payload)
                 self._sel = 0
+                self._sel_track = None          # a fresh view starts at the top
             elif action == 'exclude_bucket':
                 self._c.toggle_exclude(payload)
             elif action == 'fav_toggle':
@@ -703,11 +819,13 @@ class MediaDeckWindow:
                 if hasattr(self._c, 'toggle_filter'):
                     self._c.toggle_filter(payload[0], payload[1])
                     self._sel = 0
+                    self._sel_track = None          # a fresh view starts at the top
                     self._scroll = 0
             elif action == 'filter_clear':
                 if hasattr(self._c, 'clear_filters'):
                     self._c.clear_filters()
                     self._sel = 0
+                    self._sel_track = None          # a fresh view starts at the top
                     self._scroll = 0
             elif action == 'pl_flyout':
                 self._pl_open = not self._pl_open
@@ -716,6 +834,7 @@ class MediaDeckWindow:
                 self._c.active_playlist = payload
                 self._pl_open = False
                 self._sel = 0
+                self._sel_track = None          # a fresh view starts at the top
                 if hasattr(self._c, 'bag_reset'):
                     self._c.bag_reset()   # a different list is a new pass
             elif action == 'pl_new':
@@ -746,7 +865,30 @@ class MediaDeckWindow:
         rows_fn = getattr(self._c, 'view_rows', None)
         rows = rows_fn() if callable(rows_fn) else             list(enumerate(self._c.library_names()))
         q = self._query.strip().lower()
-        return [(i, n) for i, n in rows if not q or q in n.lower()]
+        view = [(i, n) for i, n in rows if not q or q in n.lower()]
+        self._follow_selection(view)
+        return view
+
+    def _follow_selection(self, view: list[tuple[int, str]]) -> None:
+        """Keep the selection on the same *track* when the view reorders.
+
+        The selection is a row number, so a sort, a search keystroke, an
+        unheart in Favorites or the Recent list moving used to leave it on
+        whatever track slid into that row, and Enter then played a different
+        track (audit 2026-11-27, P2-9).  When the rows change, the selection
+        moves to the row now holding the track it was on; if that track left
+        the view, the row stays put and the track is remembered for when it
+        comes back.
+        """
+        if view != self._sel_view:
+            self._sel_view = view
+            track = self._sel_track
+            pos = next((r for r, (i, _n) in enumerate(view) if i == track), None)
+            if pos is None:
+                return
+            self._sel = pos
+        if 0 <= self._sel < len(view):
+            self._sel_track = view[self._sel][0]
 
     # -- right-click context menu ------------------------------------------
 
@@ -768,8 +910,16 @@ class MediaDeckWindow:
                 ('Rename…', 'pl_rename', name),
                 ('Duplicate', 'pl_dup', name),
             ]
-            if missing:
-                items.append((f'Prune {missing} missing', 'pl_prune', name))
+            total = (len(pls.tracks(name))
+                     if pls is not None and hasattr(pls, 'tracks') else 0)
+            if missing and missing >= total:
+                # Every entry gone at once is an unmounted drive, not a list
+                # to empty (audit 2026-11-27, P2-10): no prune on offer.
+                items.append((f'All {missing} missing: drive offline?',
+                              'del_cancel', None))
+            elif missing:
+                items.append((f'Prune {missing} missing…', 'pl_prune_arm',
+                              (name, missing)))
             items.append(('Delete playlist…', 'pl_del_arm', name))
             self._menu_scroll = 0
             self._menu = {'x': x, 'y': y, 'name': name, 'items': items}
@@ -812,7 +962,8 @@ class MediaDeckWindow:
 
     def _tag_edit_key(self, sym: int, mod: int) -> None:
         """Keystrokes while the tag editor is open (Tab/arrows move, Enter
-        saves, Esc cancels).  ASCII only -- the console font has no wider set."""
+        saves, Esc cancels, Ctrl+V pastes).  Characters arrive as
+        SDL_TEXTINPUT (see _on_text)."""
         ed = self._tag_edit
         if ed is None or _tags_mod is None:
             return
@@ -833,14 +984,11 @@ class MediaDeckWindow:
         cur = ed['fields'].get(key, '')
         if sym == sdl2.SDLK_BACKSPACE:
             ed['fields'][key] = cur[:-1]
-        elif 32 <= sym < 127:
-            ch = chr(sym)
-            if mod & (sdl2.KMOD_LSHIFT | sdl2.KMOD_RSHIFT):
-                ch = ch.upper()
-            ed['fields'][key] = cur + ch
-        else:
+            ed['msg'] = ''
             return
-        ed['msg'] = ''
+        text = self._typed(sym, mod)
+        if text:
+            self._on_text(text)
 
     def _tag_edit_save(self) -> None:
         ed = self._tag_edit
@@ -850,9 +998,13 @@ class MediaDeckWindow:
         if not ok:
             ed['msg'] = msg
             return
-        if hasattr(self._c, 'rescan_library'):
-            try:                               # the row's name moved
-                self._c.rescan_library()
+        # The row's name moved: re-read the library off the main thread
+        # (request_rescan), never a blocking walk inside the key handler.
+        rescan = (getattr(self._c, 'request_rescan', None)
+                  or getattr(self._c, 'rescan_library', None))
+        if callable(rescan):
+            try:
+                rescan()
             except Exception as exc:
                 log.warning('media-deck: rescan after tag edit: %s', exc)
         self._tag_edit = None
@@ -940,7 +1092,7 @@ class MediaDeckWindow:
 
     def _prompt_key(self, sym: int, mod: int) -> None:
         """Keystrokes while the prompt is open: Enter commits, Esc cancels.
-        ASCII only -- same constraint as the tag editor."""
+        Ctrl+V pastes; characters arrive as SDL_TEXTINPUT (see _on_text)."""
         pr = self._prompt
         if pr is None:
             return
@@ -953,14 +1105,11 @@ class MediaDeckWindow:
         cur = str(pr.get('value', ''))
         if sym == sdl2.SDLK_BACKSPACE:
             pr['value'] = cur[:-1]
-        elif 32 <= sym < 127:
-            ch = chr(sym)
-            if mod & (sdl2.KMOD_LSHIFT | sdl2.KMOD_RSHIFT):
-                ch = ch.upper()
-            pr['value'] = cur + ch
-        else:
+            pr['msg'] = ''
             return
-        pr['msg'] = ''
+        text = self._typed(sym, mod)
+        if text:
+            self._on_text(text)
 
     def _prompt_commit(self) -> None:
         pr = self._prompt
@@ -1087,8 +1236,7 @@ class MediaDeckWindow:
                     mpath, delta = payload
                     if mpath and hasattr(pls, 'move_path'):
                         pls.move_path(self._c.active_playlist, mpath, delta)
-                        self._sel = max(0, min(len(self._view()) - 1,
-                                               self._sel + delta))
+                        self._view()     # the selection follows the moved track
                 self._menu = None
             elif action == 'pl_rename':
                 pls_name = payload
@@ -1113,6 +1261,10 @@ class MediaDeckWindow:
                     if copy:
                         self._c.active_playlist = copy
                 self._menu = None
+            elif action == 'pl_prune_arm':  # arm: the next click really prunes
+                menu['items'] = [(f'SURE? PRUNE {payload[1]} MISSING', 'pl_prune',
+                                  payload[0]),
+                                 ('Cancel', 'del_cancel', None)]
             elif action == 'pl_prune':
                 if pls is not None and hasattr(pls, 'prune_missing'):
                     gone = pls.prune_missing(payload)
@@ -2220,6 +2372,7 @@ class MediaDeckWindow:
         with self._frame_lock:
             self._regions = regions
             self._rows = rows
+            self._flyout_hit = self._flyout_rect
             self._menu_rects = menu_rects
             self._tag_rects = tag_rects
             self._prompt_rects = prompt_rects

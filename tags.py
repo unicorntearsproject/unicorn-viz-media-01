@@ -52,6 +52,17 @@ FIELD_LABELS: dict[str, str] = {
 # Containers with no portable tagging story -- see the module docstring.
 _UNTAGGABLE = {'.wav', '.wave', '.aif', '.aiff', '.aifc'}
 
+# How a multi-value tag (artist "Alice" + "Bob") shows in the one-line editor.
+# A field whose text comes back unchanged is not rewritten at all, so every
+# stored value survives an edit of another field; an edited field that held
+# several values is split on this separator again (audit 2026-11-27, P2-5).
+MULTI_SEP = '; '
+
+
+def _display(values) -> str:
+    """All of a tag's values as one editor string (blank values dropped)."""
+    return MULTI_SEP.join(s for s in (str(v).strip() for v in values or []) if s)
+
 
 def available() -> bool:
     """Whether tag editing can work at all (mutagen present)."""
@@ -64,7 +75,11 @@ def can_edit(path: str | Path) -> bool:
 
 
 def read_tags(path: str | Path) -> dict[str, str]:
-    """Current values for :data:`TAG_FIELDS`; anything missing reads as ''."""
+    """Current values for :data:`TAG_FIELDS`; anything missing reads as ''.
+
+    A field with several values reads as one string joined with
+    :data:`MULTI_SEP`, so the editor shows every value.
+    """
     out = {f: '' for f in TAG_FIELDS}
     if not _MUTAGEN_OK:
         return out
@@ -76,11 +91,9 @@ def read_tags(path: str | Path) -> dict[str, str]:
         if f is None:
             return out
         for field in TAG_FIELDS:
-            val = f.get(field)
-            if val:
-                out[field] = str(val[0])
+            out[field] = _display(f.get(field))
     except Exception as exc:
-        log.debug('dj-mixer-01: tag read failed for %s: %s', p, exc)
+        log.debug('media-01: tag read failed for %s: %s', p, exc)
     return out
 
 
@@ -116,9 +129,13 @@ def read_bpm(path: str | Path) -> float:
 def write_tags(path: str | Path, fields: dict[str, str]) -> tuple[bool, str]:
     """Write *fields* into the file's metadata.  Returns ``(ok, message)``.
 
-    Only keys in :data:`TAG_FIELDS` are honoured.  An empty string clears that
-    tag.  The audio stream is never touched, so the track's audio hash — and
-    therefore its cues, loops and stems — survives.
+    Only keys in :data:`TAG_FIELDS` are honored.  An empty string (or None)
+    clears that tag.  A field whose text matches what :func:`read_tags` reports
+    is left exactly as stored, multiple values included; when nothing changed
+    the file is not rewritten.  An edited field that held several values is
+    split on :data:`MULTI_SEP`.  An ID3v2.3 file stays v2.3.  The audio stream
+    is never touched, so the track's audio hash — and therefore its cues,
+    loops and stems — survives.
     """
     if not _MUTAGEN_OK:
         return False, 'tag editing needs mutagen'
@@ -127,13 +144,14 @@ def write_tags(path: str | Path, fields: dict[str, str]) -> tuple[bool, str]:
         return False, 'file not found'
     if p.suffix.lower() in _UNTAGGABLE:
         return False, f'{p.suffix.upper().lstrip(".")} has no portable tag format'
-    clean = {k: str(v).strip() for k, v in fields.items() if k in TAG_FIELDS}
+    clean = {k: ('' if v is None else str(v)).strip()
+             for k, v in fields.items() if k in TAG_FIELDS}
     if not clean:
         return False, 'nothing to write'
     try:
         return _write_easy(p, clean)
     except Exception as exc:
-        log.warning('dj-mixer-01: tag write failed for %s: %s', p, exc)
+        log.warning('media-01: tag write failed for %s: %s', p, exc)
         return False, f'{type(exc).__name__}: {exc}'
 
 
@@ -146,13 +164,35 @@ def _write_easy(p: Path, clean: dict[str, str]) -> tuple[bool, str]:
             f.add_tags()
         except Exception:
             pass
+    changed = False
     for field, value in clean.items():
+        current = list(f.get(field) or [])
+        if value == _display(current):
+            continue                           # untouched: keep every value
+        changed = True
         if value:
-            f[field] = [value]
+            f[field] = ([v.strip() for v in value.split(MULTI_SEP) if v.strip()]
+                        if len(current) > 1 else [value])
         elif field in f:
             del f[field]
-    f.save()
+    if not changed:
+        return True, 'no changes'
+    f.save(**_save_kwargs(p, f))
     return True, 'saved'
+
+
+def _save_kwargs(p: Path, f) -> dict:
+    """Keep an ID3v2.3 file at v2.3 (mutagen saves v2.4 unless told)."""
+    from mutagen.easyid3 import EasyID3  # noqa: PLC0415
+    from mutagen.id3 import ID3  # noqa: PLC0415
+    if not isinstance(f.tags, EasyID3):
+        return {}
+    try:
+        if ID3(str(p)).version[:2] == (2, 3):
+            return {'v2_version': 3}
+    except Exception as exc:                   # no ID3 header yet: default
+        log.debug('media-01: ID3 version probe failed for %s: %s', p, exc)
+    return {}
 
 
 def display_name(fields: dict[str, str], fallback: str = '') -> str:

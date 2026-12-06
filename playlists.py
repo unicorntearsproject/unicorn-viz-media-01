@@ -183,13 +183,19 @@ class MediaPlaylists:
         """Drop every dead path from playlist *name*; returns how many went.
 
         Only ever removes entries whose file is gone, so a playlist of real
-        tracks is untouched.
+        tracks is untouched.  Refuses (returns 0) when *every* entry is gone:
+        that is an unmounted or sleeping music drive, and pruning would empty
+        the list for good (audit 2026-11-27, P2-10).
         """
         tracks = self._lists.get(name)
         if not tracks:
             return 0
         dead = set(self.missing(name))
         if not dead:
+            return 0
+        if len(dead) >= len(set(tracks)):
+            log.warning('media-01: not pruning %r: all %d entries are missing '
+                        '(music drive offline?)', name, len(tracks))
             return 0
         self._lists[name] = [p for p in tracks if p not in dead]
         self.save()

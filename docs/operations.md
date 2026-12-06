@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-09-04
+Last updated: 2026-12-05
 
 ## Purpose
 
@@ -60,7 +60,19 @@ persisted).  Two icons sit at the right of the tab row:
 The playlist picker rows carry count + running time and a `!n` badge when
 entries point at files that no longer exist; right-clicking a row offers
 **Rename…** (order-preserving, collisions refused), **Duplicate**,
-**Prune n missing**, and an armed **Delete**.  Hovering nearly anything —
+**Prune n missing…** and **Delete…**, both armed (a second **SURE?** click
+fires them).  When *every* entry is missing (the music drive is unmounted or
+asleep) no prune is offered at all, and the store refuses one, so a list is
+never emptied by an offline drive.
+
+Text fields (search, the tag editor, playlist rename) take typed text through
+SDL text input, so the keyboard layout, Shift, Caps Lock and accented
+characters all work, and Ctrl+V pastes.  With the search box focused,
+Ctrl/Alt hotkeys still reach the player.  The selection stays on the same
+track when a sort, a search or a list change reorders the rows.  The tag
+editor shows every value of a multi-value tag joined with `; `; fields you
+do not touch are saved exactly as they were, and a save with no changes
+leaves the file alone.  Saving tags rescans the library in the background.  Hovering nearly anything —
 rows, transport, tabs, crates — raises a tooltip through the core tooltip
 system; a row's tooltip is its full tag card (artist / album / genre / year /
 length / crate).
@@ -148,7 +160,10 @@ A checkbox next to crossfade loudness-matches tracks the way the mixer's
 decks do: K-weighted RMS (ITU-R BS.1770) over the loudest half of the
 track, normalized and clamped.  Measured once per track on a background
 thread — never blocks playback — and cached in the playlists store, so a
-file is only ever decoded for this once.  Needs a gain-capable backend
+file is only ever decoded for this once.  The file is streamed in blocks, so
+memory stays flat (about 4 MB) whatever the track's length, and only one
+measurement runs at a time: skipping through tracks drops the ones skipped
+past.  Results are stored and applied on the main thread.  Needs a gain-capable backend
 (VLC) and a decoder (`soundfile` or `av`) to measure with; the checkbox
 reads "(needs VLC)" and stays informational otherwise.  On by default.
 
@@ -170,9 +185,8 @@ runtime re-probe):
 2. **mpv** (subprocess) — position is estimated from wall-clock elapsed time;
    pause/resume uses `SIGSTOP`/`SIGCONT`.
 3. **ffplay** (subprocess) — same estimation/signal approach as mpv.
-4. **aplay** — listed as a last-resort fallback binary; not necessarily video
-   suppressed if picked (no `--no-video`-equivalent flag for aplay), so VLC or
-   mpv are the practical choices.
+4. **aplay** — last resort, WAV files only; anything else is refused (it
+   would play as static).  VLC or mpv are the practical choices.
 
 If none of these are available, `MediaController` logs a warning and
 `enabled` effectively has no backend — see

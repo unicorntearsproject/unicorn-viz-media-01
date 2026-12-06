@@ -19,7 +19,7 @@ reserved for that feature and parsed but not yet acted upon.
 """
 from __future__ import annotations
 
-__version__ = '0.31.4'
+__version__ = '0.31.5'
 
 import hashlib
 import json
@@ -42,6 +42,7 @@ HELP_ENTRIES = [
     ('Local Media', 'Ctrl+Alt+B', 'Previous track / restart'),
     ('Local Media', 'Ctrl+Alt+Shift+M', 'Toggle shuffle'),
     ('Local Media', 'Esc Esc', 'Close the Media Deck window (press twice)'),
+    ('Local Media', 'Ctrl+V', 'Paste into a Media Deck text field'),
 ]
 
 # Audio file extensions to scan for
@@ -53,6 +54,8 @@ _AUDIO_EXTS: frozenset[str] = frozenset({
 
 # Fallback subprocess players tried in order when VLC is unavailable
 _FALLBACK_PLAYERS: tuple[str, ...] = ('mpv', 'ffplay', 'aplay')
+# The only files the last-resort ``aplay`` decodes; everything else is refused.
+_APLAY_EXTS: frozenset[str] = frozenset({'.wav', '.wave'})
 
 # Faceted-filter categories (the mixer's tag facets, minus the DJ-only
 # BPM/stems ones).  'decade' is derived from the year tag: a listener thinks
@@ -188,37 +191,52 @@ def level_decoder_available() -> bool:
     return False
 
 
-def _decode_for_level(path: Path) -> tuple:
-    """Decode *path* to a mono float array + samplerate (soundfile → PyAV).
+# Frames per decode block for auto-level.  Memory is bounded by this, not by
+# the track's length (audit 2026-11-27, P2-7: a one-hour mix needed ~3.5 GB).
+_LEVEL_BLOCK_FRAMES = 65_536
 
-    Returns ``(None, 0)`` when nothing can decode it; measurement is then
-    skipped and the track plays at unity, which is what it did before
-    auto-level existed.
+
+def _level_stream(path: Path) -> tuple:
+    """``(iterator of mono float64 chunks, samplerate)`` for *path*.
+
+    soundfile first (block reads), PyAV second (frame by frame, resampled to
+    48 kHz mono).  Returns ``(None, 0)`` when nothing can open it; measurement
+    is then skipped and the track plays at unity, which is what it did before
+    auto-level existed.  A decode error part-way through raises from the
+    iterator; :func:`measure_gain` treats that as unmeasurable.
     """
     import numpy as np  # noqa: PLC0415
     try:
         import soundfile as sf  # noqa: PLC0415
-        data, sr = sf.read(str(path), dtype='float32', always_2d=True)
-        return data.mean(axis=1).astype(np.float64), int(sr)
-    except Exception:
-        pass
+        sr = int(sf.info(str(path)).samplerate)
+
+        def _sf_chunks():
+            for block in sf.blocks(str(path), blocksize=_LEVEL_BLOCK_FRAMES,
+                                   dtype='float32', always_2d=True):
+                yield block.mean(axis=1).astype(np.float64)
+        return _sf_chunks(), sr
+    except Exception as exc:
+        log.debug('media-01: soundfile cannot open %s for auto-level: %s', path, exc)
     try:
         import av  # noqa: PLC0415
-        chunks = []
+        with av.open(str(path)) as probe:
+            if not probe.streams.audio:
+                return None, 0
+    except Exception as exc:
+        log.debug('media-01: auto-level decode failed for %s: %s', path, exc)
+        return None, 0
+
+    def _av_chunks():
         with av.open(str(path)) as container:
             stream = container.streams.audio[0]
             resampler = av.AudioResampler(format='flt', layout='mono',
                                           rate=48_000)
             for frame in container.decode(stream):
                 for out in resampler.resample(frame):
-                    chunks.append(out.to_ndarray().reshape(-1))
+                    yield out.to_ndarray().reshape(-1).astype(np.float64)
             for out in resampler.resample(None):
-                chunks.append(out.to_ndarray().reshape(-1))
-        if chunks:
-            return np.concatenate(chunks).astype(np.float64), 48_000
-    except Exception as exc:
-        log.debug('media-01: auto-level decode failed for %s: %s', path, exc)
-    return None, 0
+                yield out.to_ndarray().reshape(-1).astype(np.float64)
+    return _av_chunks(), 48_000
 
 
 def measure_gain(path: Path) -> float | None:
@@ -226,25 +244,49 @@ def measure_gain(path: Path) -> float | None:
 
     Per-second RMS blocks, top 50%, so long quiet intros/outros do not
     inflate a quiet track's gain.  None when the file cannot be measured.
+
+    Streams the file in blocks of :data:`_LEVEL_BLOCK_FRAMES` with the
+    K-weighting filters' state carried across blocks, so the answer matches
+    a whole-file pass while memory stays flat whatever the track's length.
     """
     import numpy as np  # noqa: PLC0415
-    mono, sr = _decode_for_level(path)
-    if mono is None or mono.shape[0] < 4096 or sr <= 0:
+    chunks, sr = _level_stream(path)
+    if chunks is None or sr <= 0:
         return None
     try:
         from scipy.signal import lfilter  # noqa: PLC0415
         (b1, a1), (b2, a2) = _k_weight_coeffs(float(sr))
-        weighted = lfilter(b2, a2, lfilter(b1, a1, mono))
+        z1 = np.zeros(max(len(a1), len(b1)) - 1)
+        z2 = np.zeros(max(len(a2), len(b2)) - 1)
     except Exception:
-        weighted = mono                    # weighting optional, never fatal
-    power = np.square(weighted)
-    n = power.shape[0] // sr
-    if n >= 2:
-        blocks = power[:n * sr].reshape(n, sr).mean(axis=1)
-        loud = np.sort(blocks)[n // 2:]
+        lfilter = None                     # weighting optional, never fatal
+    blocks: list[float] = []               # mean power per whole second
+    carry = np.zeros(0)
+    total = 0.0
+    count = 0
+    try:
+        for mono in chunks:
+            if lfilter is not None:
+                y, z1 = lfilter(b1, a1, mono, zi=z1)
+                mono, z2 = lfilter(b2, a2, y, zi=z2)
+            power = np.square(mono)
+            total += float(power.sum())
+            count += power.shape[0]
+            power = np.concatenate((carry, power)) if carry.size else power
+            whole = power.shape[0] // sr
+            if whole:
+                blocks.extend(power[:whole * sr].reshape(whole, sr).mean(axis=1).tolist())
+            carry = power[whole * sr:].copy()
+    except Exception as exc:
+        log.debug('media-01: auto-level decode failed for %s: %s', path, exc)
+        return None
+    if count < 4096:
+        return None
+    if len(blocks) >= 2:
+        loud = np.sort(np.asarray(blocks))[len(blocks) // 2:]
         rms = float(np.sqrt(max(1e-12, loud.mean())))
     else:
-        rms = float(np.sqrt(max(1e-12, power.mean())))
+        rms = float(np.sqrt(max(1e-12, total / count)))
     return float(np.clip(_AUTOGAIN_TARGET_RMS / rms,
                          _AUTOGAIN_MIN, _AUTOGAIN_MAX))
 
@@ -638,7 +680,7 @@ class _VlcBackend:
 
 
 class _SubprocessBackend:
-    """Subprocess fallback backend (mpv / ffplay)."""
+    """Subprocess fallback backend (mpv / ffplay; aplay for WAV only)."""
 
     def __init__(self, player_bin: str) -> None:
         self._bin = player_bin
@@ -659,6 +701,16 @@ class _SubprocessBackend:
             cmd = [self._bin, '--no-video', '--really-quiet', str(path)]
         elif 'ffplay' in self._bin:
             cmd = [self._bin, '-nodisp', '-autoexit', '-loglevel', 'quiet', str(path)]
+        elif (Path(self._bin).stem.lower() == 'aplay'
+                and Path(path).suffix.lower() not in _APLAY_EXTS):
+            # aplay reads anything it does not recognize as raw 8-bit PCM, so
+            # an MP3 or FLAC plays as loud static (audit 2026-11-27, P2-11).
+            # Refuse instead: the track reads as ended, and the player's
+            # dud guard stops after a few in a row.
+            log.warning('media-01: aplay cannot decode %s; install python-vlc, '
+                        'mpv or ffplay to play it', Path(path).name)
+            self._proc = None
+            return
         else:
             cmd = [self._bin, str(path)]
 
@@ -773,9 +825,21 @@ class MediaController:
     # normal case) wait here for the library; see _apply_deferred_startup().
     _pending_last_track: str = ''
     _boot_pending: bool = False
+    # A rescan asked for while a load was in flight; run once it lands.
+    _rescan_after_load: bool = False
+    # Auto-level worker state (see _apply_auto_level); guarded by _level_lock.
+    _level_next: tuple | None = None
+    _level_busy: bool = False
     # Bumped on every library install; part of the buckets() cache key.
     _library_gen: int = 0
     _buckets_cache: tuple | None = None
+    # (key, value) caches for the per-frame deck queries; see _view_key().
+    _names_cache: tuple | None = None
+    _parts_cache: tuple | None = None
+    _view_cache: tuple | None = None
+    _vparts_cache: tuple | None = None
+    _rows_cache: tuple | None = None
+    _stats_cache: tuple | None = None
     # True while the sounding file has left the library (see _remap_indices).
     _index_orphaned: bool = False
     CONFIG_EDITOR_CATEGORY = 'Performance'
@@ -1080,6 +1144,8 @@ class MediaController:
         # (K-weighted loudest-half RMS -> clamped gain).  Measured once per
         # track on a background thread, cached in the playlists store.
         self.auto_level_enabled = bool(self._cfg.get('auto_level', True))
+        self._level_lock = threading.Lock()
+        self._level_results: list[tuple[str, str, float]] = []
         # Sparkle intensity for the deck's decorative glints -- the platter's
         # orbiting sparkle, the flanking sparks, and the spectrum strip's
         # flecks.  A local slider, not a shared one: the mixer's own SPARKLE
@@ -1303,11 +1369,17 @@ class MediaController:
     def _apply_auto_level(self, path: str | None) -> None:
         """Level the track that just started: cached gain now, else measure.
 
-        The measurement decodes the whole file, so it runs on a daemon
-        thread; the result is applied only if that track is still the one
+        The measurement decodes the whole file, so it runs on one background
+        worker; the result is applied only if that track is still the one
         playing (a skip mid-measure must not re-level the next tune), and is
         cached in the playlists store either way so each file is measured
         once, ever.
+
+        At most one measurement runs at a time: a skip while one is running
+        replaces the waiting request instead of starting another thread, and
+        the result is stored and applied on the main thread in
+        :meth:`update` (:meth:`_drain_level_results`), never from the worker
+        (audit 2026-11-27, P2-7).
         """
         setg = getattr(self._backend, 'set_track_gain', None)
         if (not path or not callable(setg) or not self.auto_level_enabled
@@ -1320,29 +1392,51 @@ class MediaController:
             setg(cached)
             return
         token = self._track_id                   # who the result belongs to
+        with self._level_lock:
+            self._level_next = (path, token)
+            if self._level_busy:
+                return                           # the worker picks it up next
+            self._level_busy = True
+        threading.Thread(target=self._level_worker, daemon=True,
+                         name='media-autolevel').start()
 
-        def _measure() -> None:
+    def _level_worker(self) -> None:
+        """Measure queued tracks one at a time; hand results to the main thread."""
+        while True:
+            with self._level_lock:
+                job, self._level_next = self._level_next, None
+                if job is None:
+                    self._level_busy = False
+                    return
+            path, token = job
             try:
                 gain = measure_gain(Path(path))
             except Exception as exc:             # pragma: no cover - defensive
                 log.debug('media-01: auto-level failed for %s: %s', path, exc)
                 gain = None
-            if gain is None:
+            if gain is not None:
+                with self._level_lock:
+                    self._level_results.append((path, token, gain))
+
+    def _drain_level_results(self) -> None:
+        """Main thread: cache finished measurements and level the live track."""
+        with self._level_lock:
+            if not self._level_results:
                 return
+            done, self._level_results = self._level_results, []
+        store = self._playlists
+        for path, token, gain in done:
             if store is not None and hasattr(store, 'remember_gain'):
                 try:
                     store.remember_gain(path, gain)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning('media-01: could not cache auto-level gain: %s', exc)
             if (self._track_id == token and self.auto_level_enabled
                     and callable(getattr(self._backend, 'set_track_gain',
                                          None))):
                 self._backend.set_track_gain(gain)
                 log.info('media-01: auto-level %.2fx for %s',
                          gain, Path(path).name)
-
-        threading.Thread(target=_measure, daemon=True,
-                         name='media-autolevel').start()
 
     def cycle_repeat(self) -> str:
         """Loop button: cycle repeat ALL -> ONE -> OFF (playback wrap mode)."""
@@ -1429,8 +1523,57 @@ class MediaController:
         return [names[i] if 0 <= i < len(names) else '(missing)'
                 for i in self._queue[:max(0, n)]]
 
+    def _library_key(self) -> tuple:
+        """Identity of the installed library, for the query caches.
+
+        Every install bumps ``_library_gen``; the list's id and length also
+        catch a library assigned directly (tests, tools).
+        """
+        return (self._library_gen, id(self._library), len(self._library))
+
+    def _view_key(self) -> tuple:
+        """Everything :meth:`view_indices` reads, as a hashable snapshot.
+
+        The deck asks for the view several times per frame and a rebuild walks
+        the whole library (~50 ms at 10,000 tracks, audit 2026-11-27, P2-3),
+        so the answer is cached under this key.  Mutable inputs (filters,
+        excluded crates, favorites, the playlist's stored order, the recent
+        list) are copied into the key, so changing any of them in place still
+        invalidates it.  Read with defaults, like :attr:`library_loading`,
+        so a partly built controller (tests, tools) still answers.
+        """
+        store = getattr(self, '_playlists', None)
+        mode = getattr(self, 'mode', 'library')
+        playlist = getattr(self, 'active_playlist', None)
+        if mode == 'playlists' and store and playlist:
+            src: tuple = ('pl', playlist, tuple(store.tracks(playlist)))
+        elif mode == 'favorites':
+            src = ('fav', frozenset(store.favorites) if store else frozenset())
+        elif mode == 'recent':
+            src = ('recent', tuple(store.recent) if store else ())
+        else:
+            src = ('lib', getattr(self, 'bucket', None),
+                   frozenset(store.excluded) if store else frozenset())
+        filters = tuple(sorted((f, frozenset(v))
+                               for f, v in getattr(self, '_filters', {}).items() if v))
+        return (self._library_key(), src, filters,
+                getattr(self, '_sort_key', None), getattr(self, '_sort_asc', True))
+
     def library_names(self) -> list[str]:
-        """Display names ('Artist - Title' or stem) for the browser list."""
+        """Display names ('Artist - Title' or stem) for the browser list.
+
+        Cached per installed library (see :meth:`_library_key`).
+        """
+        key = self._library_key()
+        cached = self._names_cache
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        out = self._build_library_names()
+        self._names_cache = (key, tuple(out))
+        return out
+
+    def _build_library_names(self) -> list[str]:
+        """Walk the library for :meth:`library_names` (uncached)."""
         out: list[str] = []
         for t in self._library:
             title = str(t.get('title', '') or '') or Path(str(t.get('path', ''))).stem
@@ -1445,8 +1588,19 @@ class MediaController:
         them apart rather than pre-joined -- a joined string cannot
         column-align, and on a long list the eye scans one field at a time.
         An untagged file reports an empty artist, which is the signal the UI
-        uses to give the filename the whole width.
+        uses to give the filename the whole width.  Cached per installed
+        library (see :meth:`_library_key`).
         """
+        key = self._library_key()
+        cached = self._parts_cache
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        out = self._build_library_parts()
+        self._parts_cache = (key, tuple(out))
+        return out
+
+    def _build_library_parts(self) -> list[tuple[str, str, float]]:
+        """Walk the library for :meth:`library_parts` (uncached)."""
         out: list[tuple[str, str, float]] = []
         for t in self._library:
             title = str(t.get('title', '') or '') or Path(str(t.get('path', ''))).stem
@@ -1459,10 +1613,19 @@ class MediaController:
         return out
 
     def view_parts(self) -> list[tuple[int, str, str, float]]:
-        """:meth:`library_parts` for the active view, with library indices."""
+        """:meth:`library_parts` for the active view, with library indices.
+
+        Cached under :meth:`_view_key`; callers get their own copy.
+        """
+        key = self._view_key()
+        cached = self._vparts_cache
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
         parts = self.library_parts()
-        return [(i, *parts[i]) for i in self.view_indices()
-                if 0 <= i < len(parts)]
+        out = [(i, *parts[i]) for i in self.view_indices()
+               if 0 <= i < len(parts)]
+        self._vparts_cache = (key, tuple(out))
+        return out
 
     def playlist_stats(self, name: str) -> dict:
         """Count, running time, unknown-length and dead-path counts for one
@@ -1496,12 +1659,18 @@ class MediaController:
         A row count answers "how much have I got" only if you already know the
         tracks.  Files whose length never got read contribute zero and are
         counted separately, so the total reads as *at least* this long rather
-        than silently short.
+        than silently short.  Cached under :meth:`_view_key`.
         """
+        key = self._view_key()
+        cached = self._stats_cache
+        if cached is not None and cached[0] == key:
+            return dict(cached[1])
         rows = self.view_parts()
         total = sum(d for _i, _a, _t, d in rows if d > 0.0)
         unknown = sum(1 for _i, _a, _t, d in rows if d <= 0.0)
-        return {'count': len(rows), 'duration_s': total, 'unknown': unknown}
+        stats = {'count': len(rows), 'duration_s': total, 'unknown': unknown}
+        self._stats_cache = (key, dict(stats))
+        return stats
 
     # ------------------------------------------------------------------
     # Subsystem interface (called by app.py)
@@ -1515,6 +1684,8 @@ class MediaController:
         now = time.monotonic()
         if self._library_loading:
             self._poll_library_load()     # the prescan lands here, one frame late at most
+        if getattr(self, '_level_results', None):
+            self._drain_level_results()   # auto-level results, main thread only
         self._capture_audio_levels(audio)
 
         tick = getattr(self._backend, 'tick', None)
@@ -1530,9 +1701,13 @@ class MediaController:
             self._is_playing = True
             self._status = 'playing'
             # Crossfade begins *before* the outro ends so the tracks overlap.
+            # Only for a track long enough to fade in and out without the two
+            # overlapping: a jingle shorter than the crossfade met the test on
+            # its first frame and was faded away unheard (audit 2026-11-27,
+            # P2-6); it now plays to its end and advances like any track.
             if (self.crossfade_enabled and not self._end_handled
                     and getattr(self._backend, 'can_crossfade', False)
-                    and self._duration_s > 0.0
+                    and self._duration_s > 2.0 * self._crossfade_s
                     and (self._duration_s - self._position_s)
                     <= self._crossfade_s):
                 self._end_handled = True
@@ -1920,7 +2095,19 @@ class MediaController:
         order is never rewritten (that order is the owner's work), and the
         recent list keeps its newest-first order unless a column was
         explicitly asked for.
+
+        Cached under :meth:`_view_key`; callers get their own copy.
         """
+        key = self._view_key()
+        cached = self._view_cache
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        idx = self._build_view_indices()
+        self._view_cache = (key, tuple(idx))
+        return idx
+
+    def _build_view_indices(self) -> list[int]:
+        """Walk the library for :meth:`view_indices` (uncached)."""
         if self.mode == 'playlists' and self._playlists and self.active_playlist:
             by_path = {str(t.get('path', '')): i
                        for i, t in enumerate(self._library)}
@@ -1972,11 +2159,21 @@ class MediaController:
         media dir, '/'-joined, truncated to ``crate_depth`` (default 5).
 
         Prefers a background prescan result (kicked off during the splash).
-        If the prescan is still running: ``wait=True`` blocks for it (the
-        old behaviour, for tools and runtime rescans); ``wait=False`` returns
-        False and leaves the install to ``update()``.  With no prescan at
-        all, the walk runs here.  Returns True when the library is in place.
+        If the prescan is still running: ``wait=True`` blocks for it (for
+        tools); ``wait=False`` returns False and leaves the install to
+        ``update()``.  With no prescan at all, the walk runs here.  Returns
+        True when the library is in place.
+
+        A rescan asked for while this controller's own load is still in
+        flight (a delete or tag save during the startup scan) never blocks:
+        it returns False and runs once that load has landed and the deferred
+        startup steps have been applied (audit 2026-11-27, P2-1 follow-up).
+        Blocking here stalled the main thread for up to 300 s and consumed
+        the load the frame loop was waiting for.
         """
+        if self.library_loading:
+            self._rescan_after_load = True
+            return False
         key = str(self._media_dir.resolve()) if self._media_dir.exists() else str(self._media_dir)
         cached: list[dict[str, Any]] | None
         with _LIBRARY_SCAN_LOCK:
@@ -2031,6 +2228,27 @@ class MediaController:
         if self._play_when_loaded and self._library:
             self._play_when_loaded = False
             log.info('media-01: deferred auto-play: %s', self.play_pause())
+        if self._rescan_after_load:
+            # A delete or tag save landed while that scan was walking; it may
+            # have read the file before the change, so walk again.
+            self._rescan_after_load = False
+            self.request_rescan()
+
+    def request_rescan(self) -> bool:
+        """Re-read the library on a background thread; install it in update().
+
+        The tag editor's save uses this rather than :meth:`rescan_library`
+        so the walk (about 200 ms warm at 10,800 files, seconds cold) never
+        runs on the main thread.  Until the new scan lands the deck keeps
+        showing the current library.  Returns True when a scan started now,
+        False when it was queued behind the load already in flight.
+        """
+        if self.library_loading:
+            self._rescan_after_load = True
+            return False
+        type(self).prescan_async(self._cfg)
+        self.rescan_library(wait=False)
+        return True
 
     def _install_library(self, tracks: list[dict[str, Any]], *, shuffle: bool) -> None:
         depth = max(1, int(self._cfg.get('crate_depth', 5) or 5))
@@ -2151,9 +2369,18 @@ class MediaController:
         return None
 
     def view_rows(self) -> list[tuple[int, str]]:
-        """(library index, display name) rows for the active view."""
+        """(library index, display name) rows for the active view.
+
+        Cached under :meth:`_view_key`; callers get their own copy.
+        """
+        key = self._view_key()
+        cached = self._rows_cache
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
         names = self.library_names()
-        return [(i, names[i]) for i in self.view_indices()]
+        out = [(i, names[i]) for i in self.view_indices()]
+        self._rows_cache = (key, tuple(out))
+        return out
 
     def _note_set_over(self) -> None:
         """The playlist finished with REPEAT OFF: say so on the session bus.
@@ -2600,7 +2827,10 @@ class MediaController:
         self._banner_promote_at = time.monotonic() + self._now_playing_banner_delay_s
 
         faded = False
-        if (self.crossfade_enabled and self._is_playing
+        # A known-short incoming track starts clean rather than fading in for
+        # longer than it lasts (see the early-advance guard in update()).
+        short = 0.0 < self._duration_s <= 2.0 * self._crossfade_s
+        if (self.crossfade_enabled and self._is_playing and not short
                 and getattr(self._backend, 'can_crossfade', False)):
             faded = bool(self._backend.crossfade_to(path, self._crossfade_s))
         if not faded:
