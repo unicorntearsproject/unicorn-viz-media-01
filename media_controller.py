@@ -19,7 +19,7 @@ reserved for that feature and parsed but not yet acted upon.
 """
 from __future__ import annotations
 
-__version__ = '0.31.5'
+__version__ = '0.31.6'
 
 import hashlib
 import json
@@ -303,11 +303,33 @@ def _app_root() -> Path:
     return Path(root).expanduser() if root else Path(__file__).resolve().parents[2]
 
 
+def _writable_path(rel: str, *, is_dir: bool = False) -> Path:
+    """``_app_root() / rel`` -- exactly as before -- unless it is read-only.
+
+    Tools audit A-P2-13: an rpm/deb prefix or an all-users Windows install
+    cannot be written by a normal user.  Core's ``resolve_writable_path``
+    (beta.209) then moves the path under its per-user state folder with the
+    same relative layout.  A root core does not know (a test's
+    ``UNICORNVIZ_APP_ROOT`` set after core was imported) or an older core
+    without the helper keeps today's path.  Nothing is created or migrated.
+    """
+    preferred = _app_root() / rel
+    try:
+        from unicornviz.paths import resolve_path, resolve_writable_path  # noqa: PLC0415
+    except ImportError:
+        return preferred
+    core_preferred = resolve_path(rel)
+    if os.path.realpath(core_preferred) != os.path.realpath(preferred):
+        return preferred
+    chosen = resolve_writable_path(rel, is_dir=is_dir)
+    return preferred if chosen == core_preferred else chosen
+
+
 def _cache_dir() -> Path:
     override = os.environ.get(_CACHE_DIR_ENV, '').strip()
     if override:
         return Path(override).expanduser()
-    return _app_root() / 'runtime'
+    return _writable_path('runtime', is_dir=True)
 
 
 def _cache_path(root: Path | None = None) -> Path:
@@ -1101,7 +1123,7 @@ class MediaController:
             _mod = _ilu.module_from_spec(_spec)
             _spec.loader.exec_module(_mod)
             store_path = self._cfg.get('playlists_path') or (
-                _app_root() / 'runtime' / 'media_playlists.json')
+                _writable_path('runtime/media_playlists.json'))
             self._playlists = _mod.MediaPlaylists(store_path)
         except Exception as exc:
             log.warning('media-01: playlists store unavailable: %s', exc)

@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-12-05
+Last updated: 2026-12-06
 
 Keys live under `[media]` in `config.toml`, which already ships a
 commented-out `[media]` block — uncomment and adjust to enable the drop-in
@@ -10,6 +10,13 @@ commented-out `[media]` block — uncomment and adjust to enable the drop-in
 dedicated `config_validator.py` entry for `[media]` (unlike some other
 drop-ins) — bad values fall back to the defaults below rather than being
 flagged at startup.
+
+The playlists store (`runtime/media_playlists.json`) and the tag cache
+(`runtime/media_library_cache-*.json`) live in the app folder.  When that
+folder cannot be written (an rpm/deb install under `/opt`, an all-users
+Windows install) they go to the per-user state folder instead
+(`~/.local/state/unicorn-viz/runtime/` on Linux,
+`%LOCALAPPDATA%\UnicornViz\runtime\` on Windows); nothing is moved or copied.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
