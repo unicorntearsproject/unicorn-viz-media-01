@@ -1,9 +1,9 @@
 # media-01 — Local Media Player
 
 Owner: Drop-in Maintainers
-Version: 0.31.3
+Version: 0.31.4
 Status: beta
-Last updated: 2026-09-13
+Last updated: 2026-12-05
 
 `media-01` is a local audio playback subsystem for unicorn-viz.  It scans a
 directory of audio files, reads ID3/Vorbis/FLAC tags via `mutagen`, and plays
@@ -101,6 +101,7 @@ Private repository: `https://github.com/iDoMeteor/unicorn-viz-media-01`
 
 ## Changelog
 
+- **0.31.4** — Deleting a file or saving tags no longer scrambles the library: the running order, the current track, the up-next queue and the now-playing path and BPM all stay on the same files, and deleting the playing track moves on as Next would (or stops, if it was paused). `boot_playlist` and the remembered last track now apply once the startup scan lands instead of being dropped. Deleted and renamed playlists stay gone after a restart. The deck's crate tree is no longer rebuilt every frame.
 - **0.31.3** — Unplayable tracks no longer cause a runaway. With the music drive unmounted or files moved, every track "ended" the frame after it started, and the player started a new one each frame (a log line, a store write and a loudness thread each time, forever under repeat-all). After three tracks in a row that never play, playback stops and the log says why.
 - **0.31.2** — A damaged, wrong-shape, foreign or newer-version playlist store is now moved aside (`media_playlists.<reason>-<timestamp>.json`) before anything is saved, instead of being overwritten with an empty one at the next track change. Saves are flushed to disk before the atomic replace.
 - **0.31.1** — **Media folder** moves to the config editor's new **System** tab (Folders, beside the ANSI art folder).

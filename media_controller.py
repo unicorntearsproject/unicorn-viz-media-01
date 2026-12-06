@@ -19,7 +19,7 @@ reserved for that feature and parsed but not yet acted upon.
 """
 from __future__ import annotations
 
-__version__ = '0.31.3'
+__version__ = '0.31.4'
 
 import hashlib
 import json
@@ -769,6 +769,15 @@ class MediaController:
     # Class-level so a controller built without __init__ (tests, tools) scans
     # with the shipped default.
     _tag_workers: int = _TAG_WORKERS
+    # Startup picks that arrive while the prescan is still walking (the
+    # normal case) wait here for the library; see _apply_deferred_startup().
+    _pending_last_track: str = ''
+    _boot_pending: bool = False
+    # Bumped on every library install; part of the buckets() cache key.
+    _library_gen: int = 0
+    _buckets_cache: tuple | None = None
+    # True while the sounding file has left the library (see _remap_indices).
+    _index_orphaned: bool = False
     CONFIG_EDITOR_CATEGORY = 'Performance'
     CONFIG_EDITOR_KEY = 'media'
     CONFIG_EDITOR_TITLE = 'Media player'
@@ -1122,6 +1131,12 @@ class MediaController:
             return
         self.mode = 'playlists'
         self.active_playlist = self._boot_playlist
+        if self.library_loading:
+            # The prescan is still walking, so every playlist looks empty.
+            # Judge and position it once the library lands (audit
+            # 2026-11-27, P2-2): _poll_library_load() calls back in here.
+            self._boot_pending = True
+            return
         view = self.view_indices()
         if not view:
             log.warning(
@@ -1199,11 +1214,33 @@ class MediaController:
         if p.get('active_playlist'):
             self.active_playlist = str(p['active_playlist'])
         if p.get('last_track'):        # restore the selection, never autoplay
-            for i, t in enumerate(self._library):
-                if str(t.get('path', '')) == p['last_track']:
-                    self._index = i
-                    break
+            if self.library_loading:   # nothing to find yet: apply on landing
+                self._pending_last_track = str(p['last_track'])
+            else:
+                self._select_path(str(p['last_track']))
         log.info('media-01: session prefs restored')
+
+    def _select_path(self, path: str) -> bool:
+        """Point the selection at the library row for *path*, if present."""
+        for i, t in enumerate(self._library):
+            if str(t.get('path', '')) == path:
+                self._index = i
+                return True
+        return False
+
+    def _apply_deferred_startup(self) -> None:
+        """Apply the last track and boot playlist held back during the prescan.
+
+        Runs on the main thread the frame the library lands, before any
+        deferred auto-play, in the same order as __init__: the remembered
+        last track first, then the boot playlist, which wins.
+        """
+        if self._pending_last_track:
+            path, self._pending_last_track = self._pending_last_track, ''
+            self._select_path(path)
+        if self._boot_pending:
+            self._boot_pending = False
+            self._maybe_boot_playlist()
 
     def _save_prefs(self) -> None:
         if self._playlists is None:
@@ -1217,7 +1254,9 @@ class MediaController:
             'volume': self._volume,
             'mode': self.mode,
             'active_playlist': self.active_playlist,
-            'last_track': self.snapshot_path_at(self._index) or '',
+            # A quit before the library landed must not forget the last track.
+            'last_track': (self.snapshot_path_at(self._index)
+                           or self._pending_last_track or ''),
         }
         self._playlists.save()
 
@@ -1615,7 +1654,7 @@ class MediaController:
         actually playing, or without a real path (e.g. index out of
         range). See docs/adr/vj-system.md.
         """
-        if not self._is_playing:
+        if not self._is_playing or self._index_orphaned:
             return
         path = self.snapshot_path_at(self._index)
         if not path:
@@ -1654,7 +1693,7 @@ class MediaController:
         (cached by path) and republished every frame while playing, since
         the bus hint expires after a few seconds.
         """
-        if not self._is_playing:
+        if not self._is_playing or self._index_orphaned:
             return
         path = self.snapshot_path_at(self._index)
         if not path:
@@ -1715,9 +1754,24 @@ class MediaController:
         ALL first (depth 0), then top-level crates; the crates along the open
         path expand inline (their children indented one depth deeper), classic
         accordion — everything else stays folded.
+
+        Cached: the deck asks every frame, and the walk costs ~200 ms at
+        10,000 tracks (audit 2026-11-27, P2-3).  The answer only changes with
+        the library, the open crate or the excluded set, which form the key.
         """
-        paths = [str(t.get('bucket', '') or '') for t in self._library]
         exc = self._playlists.excluded if self._playlists else set()
+        key = (self._library_gen, id(self._library), len(self._library),
+               self.bucket, frozenset(exc))
+        cached = self._buckets_cache
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        rows = self._build_buckets(exc)
+        self._buckets_cache = (key, tuple(rows))
+        return rows
+
+    def _build_buckets(self, exc: set[str]) -> list[tuple]:
+        """Walk the library for :meth:`buckets` (uncached)."""
+        paths = [str(t.get('bucket', '') or '') for t in self._library]
 
         def count_under(prefix: str) -> int:
             return sum(1 for b in paths
@@ -1973,6 +2027,7 @@ class MediaController:
             tracks = []
         self._install_library(tracks, shuffle=self._library_shuffle_pending)
         log.info('media-01: library loaded — %d tracks', len(self._library))
+        self._apply_deferred_startup()
         if self._play_when_loaded and self._library:
             self._play_when_loaded = False
             log.info('media-01: deferred auto-play: %s', self.play_pause())
@@ -1990,11 +2045,51 @@ class MediaController:
                 'media-01: no audio files found in %s; check media_dir in config',
                 self._media_dir,
             )
-        if shuffle and tracks and self._shuffle:
+        old = self._library
+        if old:
+            # A rescan (file deleted, tags saved): keep the running order so
+            # rows, the deck selection and every stored index still name the
+            # same files (audit 2026-11-27, P2-1).  New files go at the end.
+            rank = {str(t.get('path', '')): i for i, t in enumerate(old)}
+            tracks.sort(key=lambda t: rank.get(str(t.get('path', '')), len(old)))
+        elif shuffle and tracks and self._shuffle:
             import numpy as np  # noqa: PLC0415
             rng = np.random.default_rng()
             rng.shuffle(tracks)  # type: ignore[arg-type]
         self._library = tracks
+        self._library_gen += 1
+        if old:
+            self._remap_indices(old, tracks)
+
+    def _remap_indices(self, old: list[dict[str, Any]], new: list[dict[str, Any]]) -> None:
+        """Re-point the current index, up-next queue and shuffle bag by path.
+
+        Indices are positions, so after a rescan each one is translated
+        through its file's path.  A queued or played file that is gone is
+        dropped; a current track that is gone hands over to the next
+        surviving file after it in the old order (row 0 if none).
+        """
+        pos = {str(t.get('path', '')): i for i, t in enumerate(new)}
+
+        def follow(i: int) -> int | None:
+            if 0 <= i < len(old):
+                return pos.get(str(old[i].get('path', '')))
+            return None
+
+        cur = follow(self._index)
+        if cur is None:
+            cur = next((j for k in range(self._index + 1, len(old))
+                        if (j := follow(k)) is not None), 0)
+            # Still sounding from an open handle (removed outside the app):
+            # the new index names a different file, so publish nothing
+            # until the next track starts.
+            self._index_orphaned = bool(getattr(self, '_is_playing', False))
+        self._index = cur
+        self._queue = [j for j in map(follow, getattr(self, '_queue', []))
+                       if j is not None]
+        self._played = {j for j in map(follow, getattr(self, '_played', set()))
+                        if j is not None}
+        self._tag_bpm_path = ''            # a tag save may have changed the BPM
 
     @staticmethod
     def _under(bucket: str, prefix: str) -> bool:
@@ -2006,8 +2101,13 @@ class MediaController:
 
     def delete_track(self, index: int) -> str:
         """Delete library row *index*'s FILE from disk (context menu, after a
-        SURE? confirm in the UI) and rescan.  A playing track keeps playing —
-        the backend holds its own handle."""
+        SURE? confirm in the UI) and rescan.
+
+        Deleting the track that is playing moves on as Next would (the up-next
+        queue first, then the view); with nothing else to play, or when it
+        was paused, playback stops and the selection moves to the following
+        track.  Either way nothing keeps announcing a file that is gone.
+        """
         path = self.snapshot_path_at(index)
         if not path:
             return 'Media: nothing to delete'
@@ -2016,6 +2116,13 @@ class MediaController:
             log.warning('media-01: deleted file %s', path)
         except Exception as exc:
             return f'Media: delete failed ({exc})'
+        if path == self.snapshot_path_at(self._index) and self._status in ('playing', 'paused'):
+            if self._status == 'playing':
+                self._advance(1)
+            if self.snapshot_path_at(self._index) == path and self._backend is not None:
+                self._backend.stop()
+                self._is_playing = False
+                self._status = 'stopped'
         self.rescan_library()
         return f'Media: deleted {Path(path).name}'
 
@@ -2472,6 +2579,7 @@ class MediaController:
             return
         index = index % len(self._library)
         self._index = index
+        self._index_orphaned = False
         self._played.add(index)
         track = self._library[index]
         path: Path = track['path']

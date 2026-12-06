@@ -42,6 +42,10 @@ class MediaPlaylists:
         # Set when a bad store file could not be moved aside: saving would
         # overwrite it, so this session stays in memory only.
         self._save_blocked = False
+        # Names this session deleted or renamed away.  save() merges in lists
+        # another process added on disk; without this it also "merged" back
+        # every list deleted here (audit 2026-11-27, P2-4).
+        self._dropped: set[str] = set()
         self._load()
 
     # -- playlists -------------------------------------------------------------
@@ -121,6 +125,7 @@ class MediaPlaylists:
 
     def delete(self, name: str) -> None:
         if self._lists.pop(name, None) is not None:
+            self._dropped.add(name)
             self.save()
 
     def rename(self, old: str, new: str) -> bool:
@@ -139,6 +144,7 @@ class MediaPlaylists:
             return False
         self._lists = {(new if k == old else k): v
                        for k, v in self._lists.items()}
+        self._dropped.add(old)
         self.save()
         return True
 
@@ -328,7 +334,9 @@ class MediaPlaylists:
         # only ever as fresh as app startup. Own in-memory entries always
         # win for names both sides know about (this process's own
         # create/add/remove/delete/rename calls are authoritative for
-        # those); only names foreign to this session are pulled in.
+        # those); only names foreign to this session are pulled in -- never
+        # one this session deleted or renamed away (self._dropped), or a
+        # delete/rename would undo itself on the next save.
         lists = dict(self._lists)
         try:
             if self._path.exists():
@@ -336,7 +344,8 @@ class MediaPlaylists:
                     json.loads(self._path.read_text(encoding='utf-8')).get('playlists') or {}
                 )
                 for name, tracks in on_disk_playlists.items():
-                    if name not in lists and isinstance(tracks, list):
+                    if (name not in lists and name not in self._dropped
+                            and isinstance(tracks, list)):
                         lists[name] = [str(p) for p in tracks]
         except Exception as exc:
             log.debug('media playlists: pre-save merge skipped (%s): %s', self._path, exc)
