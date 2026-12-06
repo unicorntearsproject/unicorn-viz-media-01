@@ -82,7 +82,7 @@ _HOT     = (60, 255, 160, 255)
 _YELLOW  = (255, 210, 70, 255)
 _WARN    = (255, 120, 90, 255)
 _WAVE_HI = (0, 200, 255, 255)
-# The row the room is hearing.  A bed, not a text colour: the name colour is
+# The row the room is hearing.  A bed, not a text color: the name color is
 # already carrying other meaning, and "what is playing" has to survive it.
 # Purple because nothing else on this surface uses it.
 _PLAYING_BED = (58, 26, 92, 255)
@@ -100,16 +100,16 @@ _SEL_ON_PLAYING = (74, 44, 116, 255)     # selected *and* playing
 _ROW_HOVER_BED = (26, 34, 52, 255)       # hover with nothing else on the row
 _HOVER_LIFT = 26                         # how much a hovered row's bed lifts
 _ARTIST_MUTE = 0.85                      # the artist sits behind the title...
-_ARTIST_MIN_LUM = 484                    # ...but never duller than a mid grey
+_ARTIST_MIN_LUM = 484                    # ...but never duller than a mid gray
 
 
 def _muted(col) -> tuple[int, int, int, int]:
-    """A row colour toned back for the artist column.
+    """A row color toned back for the artist column.
 
     Keeps the hue while sitting behind the title.  The lift back is
-    proportional, so it changes how bright the colour is without changing
-    which colour it is -- muting a saturated colour by a flat factor lands
-    *below* a mid grey, which made the "quieter" field the duller one.
+    proportional, so it changes how bright the color is without changing
+    which color it is -- muting a saturated color by a flat factor lands
+    *below* a mid gray, which made the "quieter" field the duller one.
     """
     base = [c * _ARTIST_MUTE for c in col[:3]]
     lum = sum(base)
@@ -122,7 +122,7 @@ def _muted(col) -> tuple[int, int, int, int]:
 def _hover_bed(bed):
     """Lighten whatever bed a row already had, or give it one.
 
-    Additive rather than a replacement colour, so hovering never hides what
+    Additive rather than a replacement color, so hovering never hides what
     the row was already saying: a playing row stays purple, a selected row
     stays blue, both just come up under the pointer.
     """
@@ -191,7 +191,7 @@ def _crate_accent(depth: int) -> tuple[int, int, int, int]:
     """Cyan -> pink across crate *depth* (0..5+) -- a folded crate's text
     accent, following the same hue ramp the depth-tinted background already
     uses, so the tree reads as one coordinated gradient instead of tinted
-    boxes over flat grey text."""
+    boxes over flat gray text."""
     f = min(depth, 5) / 5.0
     return tuple(int(_WAVE_HI[c] * (1 - f) + _PINK[c] * f)
                  for c in range(3)) + (255,)
@@ -1510,7 +1510,7 @@ class MediaDeckWindow:
         self._draw_platter(d, plt_cx, plt_cy, plt_r, playing, pos, dur,
                            levels, sparkle)
         # The dead rectangles flanking a round platter in a square panel used
-        # to just sit there as flat panel colour -- a drift of rising sparks
+        # to just sit there as flat panel color -- a drift of rising sparks
         # puts something alive in them (the bar meters that used to live
         # here moved to the full-width spectrum strip under the transport).
         self._draw_side_show(d, lx0, lx1, plt_cx, plt_cy, plt_r, playing,
@@ -1697,7 +1697,7 @@ class MediaDeckWindow:
 
         # Spectrum strip: the full 64-band FFT as a real analyzer, filling
         # the dead vertical gap between the transport and the settings
-        # stack -- previously just flat panel colour, and the space the
+        # stack -- previously just flat panel color, and the space the
         # platter's own flanking bars were wrongly trying to occupy.
         strip_top = cy + th + 10
         strip_bot = cb_top - 8
@@ -1972,7 +1972,7 @@ class MediaDeckWindow:
                 # Empty crates read dimmer than merely-unselected ones, so
                 # 'nothing in here' is legible before you click it.
                 empty = not excluded and not bcount
-                # A folded crate used to be flat grey no matter how deep it
+                # A folded crate used to be flat gray no matter how deep it
                 # sat -- drab, per owner feedback 2026-09-04.  Its accent now
                 # follows the same cyan->pink hue ramp the depth-tinted
                 # background already uses, so the tree reads as one
@@ -2060,7 +2060,7 @@ class MediaDeckWindow:
                             if pst else f' ({n})')
                     label2 = f'{nm[:18]}{tail}'
                     # Same cyan->pink accent ramp as the crate tree, cycled
-                    # by row position -- a flat grey list used to be the
+                    # by row position -- a flat gray list used to be the
                     # complaint ("drab af"), and this is the same fix.
                     lcol2 = (_TEXT if active
                             else (_FAINT if not n
@@ -2150,12 +2150,12 @@ class MediaDeckWindow:
                 self._drip_row(d, rx0, ry - 1, rx1, ry + row_h - 3)
             if is_sel:
                 d.text((rx0 + 2, ry), '►', font=self._font_s, fill=_HOT)
-            # A plain row used to be flat battleship grey no matter what --
+            # A plain row used to be flat battleship gray no matter what --
             # "drab af", per owner feedback 2026-09-04.  It now cycles the
             # same cyan->pink accent ramp the crate tree uses, keyed to the
             # row's own (stable, scroll-independent) view index so a track
-            # keeps its colour as you scroll past it.  is_sel/is_live stay
-            # their own strong, unambiguous colours -- those are state, not
+            # keeps its color as you scroll past it.  is_sel/is_live stay
+            # their own strong, unambiguous colors -- those are state, not
             # decoration, and must never be lost in the cycle.
             ncol = (_WAVE_HI if is_live
                    else (_TEXT if is_sel else _crate_accent(i % 6)))
@@ -2176,8 +2176,8 @@ class MediaDeckWindow:
                 d.text((rx1 - 36 - len_w, ry), f'{_fmt_time(dur):>6}',
                        font=self._font_s, fill=_muted(ncol))
             fav = bool(getattr(self._c, 'is_favorite', lambda _i: False)(idx))
-            # Hover colours the glyph rather than boxing it: a rectangle round
-            # a heart looks like a bug, and the colour doubles as a preview of
+            # Hover colors the glyph rather than boxing it: a rectangle round
+            # a heart looks like a bug, and the color doubles as a preview of
             # what clicking will do.
             h_hov = (rx1 - 36 <= hx <= rx1 - 14
                      and ry - 1 <= hy_m <= ry + row_h - 3)
@@ -2620,7 +2620,7 @@ class MediaDeckWindow:
         """Fill the flanks beside the round platter with something alive.
 
         A platter is a circle in a rectangular pane, which leaves two dead
-        strips of flat panel colour beside it.  The bar meters that used to
+        strips of flat panel color beside it.  The bar meters that used to
         live here moved to the full-width spectrum strip under the transport
         (a platter-height flank was never wide enough to read as a real
         analyzer); what's left is a slow drift of rising sparks for whimsy,
@@ -2657,7 +2657,7 @@ class MediaDeckWindow:
 
     def _draw_platter(self, d, cx, cyc, r, playing, pos, dur,
                       levels=(0.0, 0.0, 0.0, 0.0), sparkle_gain=1.0) -> None:
-        """The neon platter, media-deck flavour — and now it *hears* the room.
+        """The neon platter, media-deck flavor — and now it *hears* the room.
 
         Cyan glow breathing with a slow pulse while playing, deepened by live
         bass; a beat flash on the outer rim; a radial spectrum ring orbiting
@@ -2710,7 +2710,7 @@ class MediaDeckWindow:
             base_a = -ang * 0.25
             for k in range(n):
                 v = float(spec[k if k < len(spec) else n - 1 - k])
-                if v <= 0.02:
+                if not v > 0.02:            # quiet, or NaN (audit P3-17)
                     continue
                 sa = base_a + 2.0 * math.pi * k / n
                 r0 = r + 6

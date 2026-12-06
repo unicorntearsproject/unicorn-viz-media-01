@@ -8,7 +8,7 @@ in another application followed by a rescan.
 track — hot cues, loops, the beat grid, extracted stems, saved stem configs —
 is keyed by the *audio hash*.  A tag write that rewrote the audio stream would
 change that hash and orphan the lot.  The write path here touches the metadata
-container only, and ``test_tags.py`` pins the behaviour by hashing the decoded
+container only, and ``test_tags.py`` pins the behavior by hashing the decoded
 audio before and after every supported format.
 
 Supported containers are the ones with real, portable tag support — MP3, FLAC,

@@ -876,3 +876,19 @@ def test_plain_rows_and_folded_crates_use_the_accent_ramp() -> None:
     assert 'else _crate_accent(i % 6))' in src
     # The folded-crate label branch.
     assert 'else _crate_accent(depth))' in src
+
+
+def test_platter_skips_a_nan_spectrum_band_instead_of_raising() -> None:
+    """A NaN band in the app's spectrum used to reach ``int(180 * v)`` in the
+    platter's radial ring and raise on every frame, freezing the deck (audit
+    2026-11-27, P3-17).  The band is now skipped like a quiet one; finite
+    bands draw as before."""
+    from PIL import Image, ImageDraw
+    ctl = _BigStub()
+    win = _window(ctl)
+    ctl.audio_spectrum = (float('nan'),) + tuple(i / 64.0 for i in range(1, 64))
+    img = Image.new('RGBA', (400, 400), (0, 0, 0, 0))
+    win._draw_platter(ImageDraw.Draw(img, 'RGBA'), 200, 200, 120, True,
+                      10.0, 200.0, (0.5, 0.3, 0.6, 0.0), sparkle_gain=0.0)
+    assert img.getbbox() is not None
+    win.close_now()

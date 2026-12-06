@@ -13,13 +13,13 @@ Playback engine priority:
 Position tracking uses VLC's native get_position() / get_length() when
 available; the mpv/ffplay paths estimate position via wall-clock elapsed time.
 
-TODO(future): cross-fade + auto-mixing via two VLC MediaPlayer instances with
-overlapping playback and volume ramping.  The _crossfade_ms config key is
-reserved for that feature and parsed but not yet acted upon.
+Crossfade: the VLC backend runs two MediaPlayer instances and overlaps them
+with a volume ramp (``crossfade_to``); ``crossfade_ms`` sets the ramp length.
+The mpv/ffplay backends cannot overlap and cut instead.
 """
 from __future__ import annotations
 
-__version__ = '0.31.6'
+__version__ = '0.31.7'
 
 import hashlib
 import json
@@ -157,7 +157,7 @@ _AUTOGAIN_MIN, _AUTOGAIN_MAX = 0.4, 2.5
 def _k_weight_coeffs(fs: float):
     """ITU-R BS.1770 K-weighting biquads (b, a) for samplerate *fs*.
 
-    Two stages: a high-shelf "pre-filter" modelling the head's boost of the
+    Two stages: a high-shelf "pre-filter" modeling the head's boost of the
     presence band, and an RLB high-pass de-weighting sub-bass.  Parametric
     rather than the tabulated 48 kHz constants, so it is exact at any rate.
     Unweighted RMS over-counts bass: a bass-heavy track measures louder than
@@ -631,8 +631,9 @@ class _VlcBackend:
         self._fade = None
         try:
             self._players[out_idx].stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug('media-01: stopping the outgoing crossfade player failed: %s',
+                      exc)
         # Restore levels for the next use, but only where the output survived
         # the stop() above -- the same hazard as crossfade_to, mirrored.  A
         # player whose output is gone gets its volume set by play()'s deferred
@@ -688,8 +689,8 @@ class _VlcBackend:
     def seek_s(self, seconds: float) -> None:
         try:
             self._player.set_time(int(max(0.0, seconds) * 1000))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning('media-01: seek failed: %s', exc)
 
     def shutdown(self) -> None:
         try:
@@ -697,8 +698,8 @@ class _VlcBackend:
                 p.stop()
                 p.release()
             self._instance.release()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug('media-01: VLC shutdown failed: %s', exc)
 
 
 class _SubprocessBackend:
@@ -747,8 +748,8 @@ class _SubprocessBackend:
         if self._proc and not self._paused:
             try:
                 self._proc.send_signal(__import__('signal').SIGSTOP)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning('media-01: pausing the player process failed: %s', exc)
             self._paused = True
             self._paused_at = time.monotonic()
             self._position_offset += self._paused_at - self._started_at
@@ -757,8 +758,8 @@ class _SubprocessBackend:
         if self._proc and self._paused:
             try:
                 self._proc.send_signal(__import__('signal').SIGCONT)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning('media-01: resuming the player process failed: %s', exc)
             self._paused = False
             self._started_at = time.monotonic()
 
@@ -770,8 +771,8 @@ class _SubprocessBackend:
             except Exception:
                 try:
                     self._proc.kill()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug('media-01: killing the player process failed: %s', exc)
             self._proc = None
 
     def is_playing(self) -> bool:
@@ -834,8 +835,9 @@ class MediaController:
     existing now-playing HUD band and overlay banner require no format changes.
 
     Thread-safety: update() is called on the main thread only; the backend's
-    play/pause/stop calls are also main-thread-only.  No background threads are
-    used internally.
+    play/pause/stop calls are also main-thread-only.  Background threads do
+    the library prescan and rescans, tag reads and auto-level measurement;
+    their results are installed on the main thread in update().
     """
 
 
@@ -992,9 +994,6 @@ class MediaController:
         )
         self._tag_bpm_path: str = ''          # v3 phase 4: authored-BPM publish cache
         self._tag_bpm: float = 0.0
-        # TODO(future): cross-fade + auto-mixing: duration of the overlap ramp.
-        # Wired into config now; backend support to be added in a later iteration.
-        self._crossfade_ms: int = max(0, int(self._cfg.get('crossfade_ms', 0) or 0))
 
         self._library: list[dict[str, Any]] = []
         self._index: int = 0
@@ -1740,7 +1739,7 @@ class MediaController:
                     if not (self.repeat == 'off' and self._pass_complete(view)):
                         self._advance(1)
         elif self._status == 'playing' and self._backend.is_ended():
-            # Track finished — auto-advance within the active view, honouring
+            # Track finished — auto-advance within the active view, honoring
             # the repeat mode (ALL wraps, ONE restarts, OFF stops at the end).
             if self._ended_without_playing():
                 pass                      # too many duds in a row: stopped
@@ -1817,7 +1816,7 @@ class MediaController:
                 if self._spec_band_gain is None:
                     # Visual pink-noise gain: boosts higher bands to offset
                     # music's natural rolloff, computed once from the same
-                    # log-spaced Hz centres the analyzer itself buckets by
+                    # log-spaced Hz centers the analyzer itself buckets by
                     # -- no dependency on FFT bin layout.  Cached on the
                     # class (shared by every instance; there is only ever
                     # one real one) since it never changes at runtime.
@@ -1913,13 +1912,7 @@ class MediaController:
                 log.debug('media-01: bpm publish failed: %s', exc)
 
     def handle_key(self, sym: int, mod: int) -> str | None | bool:
-        """Handle media hotkeys.
-
-        Ctrl+Alt+M   — Play / Pause
-        Ctrl+Alt+N   — Next track
-        Ctrl+Alt+B   — Previous track
-        Ctrl+Alt+Shift+M — Toggle shuffle
-        """
+        """Handle the media hotkeys listed in ``HELP_ENTRIES``."""
         try:
             import sdl2  # noqa: PLC0415
         except Exception:
@@ -2026,7 +2019,7 @@ class MediaController:
     def sort(self) -> tuple:
         return self._sort_key, self._sort_asc
 
-    # -- faceted filters (the mixer's tag facets, media-player flavour) --------
+    # -- faceted filters (the mixer's tag facets, media-player flavor) --------
 
     def distinct(self, facet: str) -> list[str]:
         """Distinct values for *facet* across the whole library, sorted.
@@ -2554,8 +2547,9 @@ class MediaController:
             if vj is not None:      # opening a 2nd SDL window can migrate GL
                 try:
                     vj.rebind_main_gl_context()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning('media-01: rebinding the main GL context failed: %s',
+                                exc)
 
     def toggle_keep_playing(self) -> str:
         """Checkbox in the Media Deck: keep playing after the window closes."""
@@ -2571,21 +2565,22 @@ class MediaController:
                 self._is_playing = False
                 self._status = 'paused'
                 log.info('media-01: paused on window close')
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning('media-01: pausing on window close failed: %s', exc)
         win = self._window
         self._window = None
         if win is not None:
             try:
                 win.close_now()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug('media-01: closing the Media Deck window failed: %s', exc)
             vj = getattr(self._app, 'vj_api', None)
             if vj is not None:
                 try:
                     vj.rebind_main_gl_context()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning('media-01: rebinding the main GL context failed: %s',
+                                exc)
 
     def toggle_window(self) -> None:
         if self.is_window_open:
@@ -2656,19 +2651,19 @@ class MediaController:
         if vj is not None and hasattr(vj, 'unregister_now_playing'):
             try:
                 vj.unregister_now_playing('media')
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug('media-01: unregistering now-playing failed: %s', exc)
         unregister = getattr(vj, 'unregister_operator_panel', None)
         if callable(unregister):
             try:
                 unregister('media')
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug('media-01: unregistering the operator panel failed: %s', exc)
         self.close_window()
         try:
             self._save_prefs()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning('media-01: saving session settings failed: %s', exc)
         if self._backend is not None:
             self._backend.shutdown()
             self._backend = None
@@ -2868,8 +2863,8 @@ class MediaController:
         if self._playlists is not None:
             try:                           # recently-played, newest first
                 self._playlists.note_played(str(path))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning('media-01: recording the played track failed: %s', exc)
 
         log.info(
             'media-01: playing [%d/%d] %s — %s',

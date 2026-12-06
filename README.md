@@ -1,7 +1,7 @@
 # media-01 — Local Media Player
 
 Owner: Drop-in Maintainers
-Version: 0.31.6
+Version: 0.31.7
 Status: beta
 Last updated: 2026-12-06
 
@@ -101,6 +101,7 @@ Private repository: `https://github.com/iDoMeteor/unicorn-viz-media-01`
 
 ## Changelog
 
+- **0.31.7** — A NaN band in the app's spectrum no longer freezes the deck (the platter skips it). Failed pauses, seeks, session-settings and recently-played saves, and GL context rebinds are logged instead of silently ignored (media audit 2026-11-27, P3-9 and P3-17).
 - **0.31.6** — On a read-only install (rpm/deb under `/opt`, an all-users Windows install) playlists, favorites and the tag cache are saved again, in the per-user state folder (`~/.local/state/unicorn-viz/runtime/` on Linux) (tools audit A-P2-13). A writable install uses exactly the same paths as before; nothing is moved or copied.
 - **0.31.5** — The deck no longer rebuilds its track list every frame (about 88 ms per frame at 10,000 tracks, now 0.1 ms). A delete or tag save during the startup scan no longer blocks for up to 300 s, and tag saves rescan in the background. The tag editor keeps multi-value tags (artist "Alice; Bob") and does not rewrite an unchanged file or turn ID3v2.3 into v2.4. Tracks shorter than twice the crossfade play whole instead of being faded away on their first frame. Auto-level streams the file (flat ~4 MB instead of ~70 MB per minute of audio) and measures one track at a time. Text fields take the keyboard layout, Shift, Caps Lock, accents and Ctrl+V paste; Ctrl/Alt hotkeys work from the search box; the selection stays on its track through sorts and searches; clicks on a flyout no longer hit the row beneath; a sideways wheel no longer scrolls. Prune asks for a confirm and is refused when every entry is missing. The `aplay` fallback plays WAV only instead of static.
 - **0.31.4** — Deleting a file or saving tags no longer scrambles the library: the running order, the current track, the up-next queue and the now-playing path and BPM all stay on the same files, and deleting the playing track moves on as Next would (or stops, if it was paused). `boot_playlist` and the remembered last track now apply once the startup scan lands instead of being dropped. Deleted and renamed playlists stay gone after a restart. The deck's crate tree is no longer rebuilt every frame.
