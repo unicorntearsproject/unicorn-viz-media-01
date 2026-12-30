@@ -97,7 +97,7 @@ media-01 is paused/stopped, the Spotify track (if playing) takes the band.
 
 ## Source
 
-Private repository: `https://github.com/iDoMeteor/unicorn-viz-media-01`
+Private repository: `https://github.com/unicorntearsproject/unicorn-viz-media-01`
 
 ## Changelog
 
